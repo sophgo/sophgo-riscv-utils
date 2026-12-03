@@ -26,7 +26,7 @@ The service is enabled during installation so it starts at boot.
 rm -rf %{_builddir}/%{name}-%{version}
 mkdir -p %{_builddir}/%{name}-%{version}
 cp -a %{_sourcedir}/Makefile %{_sourcedir}/pcie-topo.c \
-      %{_sourcedir}/tests.h %{_sourcedir}/pcie-topo.service \
+      %{_sourcedir}/pcie-topo.service \
       %{_builddir}/%{name}-%{version}/
 cd %{_builddir}/%{name}-%{version}
 make CC="${PCIE_TOPO_CC:-riscv64-linux-gnu-gcc}" cross

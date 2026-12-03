@@ -686,8 +686,6 @@ static int log_success_round(unsigned streak)
 	return streak == 1 || (streak != 0 && streak % SUCCESS_LOG_ROUNDS == 0);
 }
 
-#include "tests.h"
-
 /*
  * One collection round: collect -> serialize -> optional dump -> optional
  * IPMI send. Returns 0 on success; on failure the cause is logged (send
@@ -748,17 +746,7 @@ int main(int argc, char **argv)
 	int i;
 
 	for (i = 1; i < argc; i++) {
-		if (strcmp(argv[i], "--selftest") == 0) {
-			if (selftest_serialize() != 0)
-				return 1;
-			if (test_collect_fixture() != 0)
-				return 1;
-			if (test_collect_records() != 0)
-				return 1;
-			if (test_ipmi_chunking() != 0)
-				return 1;
-			return test_log_throttle();
-		} else if (strcmp(argv[i], "--sysfs") == 0 && i + 1 < argc) {
+		if (strcmp(argv[i], "--sysfs") == 0 && i + 1 < argc) {
 			sysfs_root = argv[++i];
 		} else if (strcmp(argv[i], "--dump") == 0 && i + 1 < argc) {
 			dump_file = argv[++i];
@@ -766,7 +754,7 @@ int main(int argc, char **argv)
 			once = 1;
 		} else {
 			fprintf(stderr,
-				"usage: %s [--selftest] [--sysfs DIR] [--dump FILE] [--once]\n",
+				"usage: %s [--sysfs DIR] [--dump FILE] [--once]\n",
 				argv[0]);
 			return 2;
 		}
