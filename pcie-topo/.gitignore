@@ -1,14 +1,10 @@
-# 编译产物
 /pcie-topo
 /build-riscv64/
-
-# 测试不提交：内嵌自测头文件和 fixture 数据
 /tests.h
 /tests/
-
-# rpmbuild 默认把中间产物写在 ~/rpmbuild；万一有人用 --define 指到本目录，也一并忽略
 /RPMS/
 /SRPMS/
 /BUILD/
 /BUILDROOT/
+/out/
 *.rpm
