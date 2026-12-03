@@ -1,0 +1,10 @@
+/pcie-topo
+/build-riscv64/
+/tests.h
+/tests/
+/RPMS/
+/SRPMS/
+/BUILD/
+/BUILDROOT/
+/out/
+*.rpm
