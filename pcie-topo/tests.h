@@ -1,0 +1,431 @@
+/*
+ * tests.h - embedded selftest for the binary topology serializer.
+ *
+ * Included by pcie-topo.c only, run via `pcie-topo --selftest`.
+ *
+ * GOLDEN is the 53-byte example from the upstream design doc section 3.8,
+ * which is self-consistent with the field tables in 3.4/3.5/3.6:
+ *   header 3B + root_bus 9B (7 formatted + 2 empty string set)
+ *   + slot device 23B (16 formatted + "SLOT1\0" + set terminator)
+ *   + no-slot device 18B (16 formatted + 2 empty string set) = 53.
+ * Invariant: every string set ends in double 00 (empty set = 00 00), so a
+ * parser can resync to the next record even for unknown record types.
+ */
+#ifndef TESTS_H
+#define TESTS_H
+
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+
+static const uint8_t GOLDEN[] = {
+	/* table header: Magic "PT", Version 1 */
+	0x50, 0x54, 0x01,
+	/* record 0: root_bus 0000:00, parent = none (7B formatted) */
+	0x01, 0x07,
+	0xFF, 0xFF,                         /* parent = 0xFFFF (none) */
+	0x00, 0x00,                         /* domain 0 */
+	0x00,                               /* bus 0 */
+	0x00, 0x00,                         /* empty string set */
+	/* record 1: pci_device 0000:00:01.0, pci_bridge, slot "SLOT1" (16B formatted) */
+	0x02, 0x10,
+	0x00, 0x00,                         /* parent = index 0 */
+	0x00, 0x00,                         /* domain 0 */
+	0x00,                               /* bus 0 */
+	0x08,                               /* dev 1, func 0 */
+	0x02,                               /* kind = pci_bridge */
+	0x1C, 0x1F,                         /* vendor 0x1f1c (LE) */
+	0x02, 0x00,                         /* device 0x0002 (LE) */
+	0x04,                               /* link speed 16 GT/s */
+	0x10,                               /* link width x16 */
+	0x01,                               /* slot string #1 */
+	0x53, 0x4C, 0x4F, 0x54, 0x31, 0x00, /* "SLOT1" + NUL */
+	0x00,                               /* string-set terminator */
+	/* record 2: pci_device 0000:01:00.0, endpoint, no slot (16B formatted) */
+	0x02, 0x10,
+	0x01, 0x00,                         /* parent = index 1 */
+	0x00, 0x00,                         /* domain 0 */
+	0x01,                               /* bus 1 */
+	0x00,                               /* dev 0, func 0 */
+	0x03,                               /* kind = endpoint */
+	0xEE, 0x10,                         /* vendor 0x10ee (LE) */
+	0x38, 0x90,                         /* device 0x9038 (LE) */
+	0x04,                               /* link speed 16 GT/s */
+	0x10,                               /* link width x16 */
+	0x00,                               /* slot string #0 (none) */
+	0x00, 0x00,                         /* empty string set */
+};
+
+_Static_assert(sizeof(GOLDEN) == 53, "GOLDEN must be 53 bytes");
+
+static void build_golden_recs(struct topo_rec *recs)
+{
+	memset(recs, 0, 3 * sizeof(*recs));
+
+	recs[0].type = 0x01;
+	recs[0].parent = 0xFFFF;
+	recs[0].domain = 0;
+	recs[0].bus = 0;
+
+	recs[1].type = 0x02;
+	recs[1].parent = 0;
+	recs[1].domain = 0;
+	recs[1].bus = 0;
+	recs[1].devfn = (1 << 3) | 0;       /* dev 1, func 0 -> 0x08 */
+	recs[1].kind = 0x02;                /* pci_bridge */
+	recs[1].vendor = 0x1f1c;
+	recs[1].device = 0x0002;
+	recs[1].lspeed = 4;
+	recs[1].lwidth = 16;
+	strcpy(recs[1].slot, "SLOT1");
+	recs[1].nslot = 1;
+
+	recs[2].type = 0x02;
+	recs[2].parent = 1;
+	recs[2].domain = 0;
+	recs[2].bus = 1;
+	recs[2].devfn = 0;
+	recs[2].kind = 0x03;                /* endpoint */
+	recs[2].vendor = 0x10ee;
+	recs[2].device = 0x9038;
+	recs[2].lspeed = 4;
+	recs[2].lwidth = 16;
+	recs[2].nslot = 0;
+}
+
+static int selftest_serialize(void)
+{
+	struct topo_rec recs[3];
+	uint8_t out[256];
+	size_t len = 0;
+	int ret;
+	size_t i;
+
+	build_golden_recs(recs);
+
+	/* golden case: full output must match GOLDEN byte-for-byte */
+	ret = serialize(recs, 3, out, sizeof(out), &len);
+	if (ret != 0) {
+		fprintf(stderr, "selftest: golden serialize returned %d, want 0\n", ret);
+		return 1;
+	}
+	if (len != sizeof(GOLDEN)) {
+		fprintf(stderr, "selftest: golden len=%zu, want %zu\n", len, sizeof(GOLDEN));
+		return 1;
+	}
+	for (i = 0; i < sizeof(GOLDEN); i++) {
+		if (out[i] != GOLDEN[i]) {
+			fprintf(stderr, "selftest: golden byte %zu = 0x%02x, want 0x%02x\n",
+				i, out[i], GOLDEN[i]);
+			return 1;
+		}
+	}
+
+	/* overflow case: cap=10 is too small for the same topology */
+	len = 0;
+	ret = serialize(recs, 3, out, 10, &len);
+	if (ret != -EOVERFLOW) {
+		fprintf(stderr, "selftest: cap=10 returned %d, want -EOVERFLOW (%d)\n",
+			ret, -EOVERFLOW);
+		return 1;
+	}
+
+	/* empty topology: header only, 3 bytes (design doc minimal packet) */
+	len = 0;
+	ret = serialize(recs, 0, out, sizeof(out), &len);
+	if (ret != 0 || len != 3 || out[0] != 0x50 || out[1] != 0x54 || out[2] != 0x01) {
+		fprintf(stderr, "selftest: n=0 ret=%d len=%zu, want ret=0 len=3 header 50 54 01\n",
+			ret, len);
+		return 1;
+	}
+
+	printf("selftest: serialize OK (golden %zu bytes, overflow -EOVERFLOW, n=0 3 bytes)\n",
+	       sizeof(GOLDEN));
+	return 0;
+}
+
+/*
+ * Hand-derived from design doc sections 3.4-3.7; not generated by collect or
+ * serialize. The fixture has two root buses, each followed by its DFS subtree.
+ * It also covers missing link files, Unknown speed, width 12, stripped labels,
+ * and all three Kind values. Bytes: 3 header + 2x9 root_bus + 23 (slot SLOT1)
+ * + 27 (slot HOST-ROOT) + 5x18 (no slot) = 161.
+ */
+static const uint8_t FIXTURE_GOLDEN[] = {
+	0x50, 0x54, 0x01,
+	/* 0: root_bus 0000:00 */
+	0x01, 0x07, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00,
+	/* 1: root_bus 0001:40 */
+	0x01, 0x07, 0xFF, 0xFF, 0x01, 0x00, 0x40, 0x00, 0x00,
+	/* 2: 0000:00:01.0, PCI bridge, SLOT1 */
+	0x02, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x02,
+	0x1C, 0x1F, 0x02, 0x00, 0x04, 0x10, 0x01,
+	0x53, 0x4C, 0x4F, 0x54, 0x31, 0x00, 0x00,
+	/* 3: 0000:01:00.0, endpoint, absent link files degrade to zero */
+	0x02, 0x10, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x03,
+	0xEE, 0x10, 0x38, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00,
+	/* 4: 0000:00:02.0, ISA class is endpoint; Unknown/12 degrade to zero */
+	0x02, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x03,
+	0x86, 0x80, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00,
+	/* 5: 0000:00:03.0, host bridge, leading label whitespace removed */
+	0x02, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x01,
+	0x00, 0x06, 0x00, 0x00, 0x01, 0x01, 0x01,
+	0x48, 0x4F, 0x53, 0x54, 0x2D, 0x52, 0x4F, 0x4F, 0x54, 0x00, 0x00,
+	/* 6: 0000:02:00.0, endpoint */
+	0x02, 0x10, 0x05, 0x00, 0x00, 0x00, 0x02, 0x00, 0x03,
+	0x34, 0x12, 0x78, 0x56, 0x00, 0x00, 0x00, 0x00, 0x00,
+	/* 7: 0001:40:00.0, PCI bridge, empty label degrades to no slot */
+	0x02, 0x10, 0x01, 0x00, 0x01, 0x00, 0x40, 0x00, 0x02,
+	0x94, 0x1D, 0x42, 0x20, 0x05, 0x08, 0x00, 0x00, 0x00,
+	/* 8: 0001:41:00.0, endpoint; parent is global record index 7 */
+	0x02, 0x10, 0x07, 0x00, 0x01, 0x00, 0x41, 0x00, 0x03,
+	0xF4, 0x1A, 0x01, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+
+_Static_assert(sizeof(FIXTURE_GOLDEN) == 161, "fixture expectation must be 161 bytes");
+
+static int test_collect_fixture(void)
+{
+	struct topo_rec recs[16];
+	uint8_t out[512];
+	size_t len = 0, i;
+	int n = 0, ret;
+
+	ret = collect("tests/fixture", recs, 16, &n);
+	if (ret != 0) {
+		fprintf(stderr, "selftest: collect returned %d, want 0\n", ret);
+		return 1;
+	}
+	if (n != 9) {
+		fprintf(stderr, "selftest: collect returned %d records, want 9\n", n);
+		return 1;
+	}
+	ret = serialize(recs, n, out, sizeof(out), &len);
+	if (ret != 0) {
+		fprintf(stderr, "selftest: fixture serialize returned %d\n", ret);
+		return 1;
+	}
+	if (len != sizeof(FIXTURE_GOLDEN)) {
+		fprintf(stderr, "selftest: fixture len=%zu, want %zu\n",
+			len, sizeof(FIXTURE_GOLDEN));
+		return 1;
+	}
+	for (i = 0; i < len; i++) {
+		if (out[i] != FIXTURE_GOLDEN[i]) {
+			fprintf(stderr, "selftest: fixture byte %zu = 0x%02x, want 0x%02x\n",
+				i, out[i], FIXTURE_GOLDEN[i]);
+			return 1;
+		}
+	}
+	printf("selftest: collect fixture OK (9 records, %zu bytes, two domains)\n", len);
+	return 0;
+}
+
+/*
+ * Record-level assertions naming the semantics the fixture exercises, so a
+ * failure says which rule broke instead of only which byte differs.
+ * Expected values follow design doc 3.5/3.7 and the Task 3 amendments.
+ */
+static int check_rec(int idx, int cond, const char *what, const struct topo_rec *r)
+{
+	if (!cond) {
+		fprintf(stderr, "selftest: rec %d (devfn 0x%02x) fails %s: kind=0x%02x "
+			"speed=%u width=%u parent=%u nslot=%u slot=\"%s\"\n",
+			idx, r->devfn, what, r->kind, r->lspeed, r->lwidth,
+			r->parent, r->nslot, r->slot);
+		return 1;
+	}
+	return 0;
+}
+
+#define CHECK(rec, idx, cond, what) \
+	do { if (check_rec(idx, (cond), (what), rec) != 0) return 1; } while (0)
+
+static int test_collect_records(void)
+{
+	struct topo_rec recs[16];
+	int n = 0, ret;
+
+	ret = collect("tests/fixture", recs, 16, &n);
+	if (ret != 0 || n != 9) {
+		fprintf(stderr, "selftest: record fixture collect ret=%d n=%d, want ret=0 n=9\n",
+			ret, n);
+		return 1;
+	}
+
+	/* root buses first, sorted by (domain,bus), parent none */
+	CHECK(&recs[0], 0, recs[0].type == 0x01 && recs[0].domain == 0x0000 &&
+	      recs[0].bus == 0x00 && recs[0].parent == 0xFFFF, "root 0000:00");
+	CHECK(&recs[1], 1, recs[1].type == 0x01 && recs[1].domain == 0x0001 &&
+	      recs[1].bus == 0x40 && recs[1].parent == 0xFFFF, "root 0001:40");
+
+	/* class hi16 mapping: 0x060400->bridge, 0x060100->endpoint, 0x060000->host */
+	CHECK(&recs[2], 2, recs[2].kind == 0x02 && recs[2].parent == 0, "00:01.0 bridge");
+	CHECK(&recs[4], 4, recs[4].kind == 0x03 && recs[4].parent == 0, "00:02.0 ISA=endpoint");
+	CHECK(&recs[5], 5, recs[5].kind == 0x01 && recs[5].parent == 0, "00:03.0 host bridge");
+
+	/* link degradation: missing files -> 0/0; "Unknown" speed -> 0; width 12 -> 0 */
+	CHECK(&recs[3], 3, recs[3].lspeed == 0 && recs[3].lwidth == 0 &&
+	      recs[3].parent == 2, "01:00.0 missing link");
+	CHECK(&recs[4], 4, recs[4].lspeed == 0 && recs[4].lwidth == 0, "02.0 Unknown/12");
+
+	/* label: trailing \n + leading whitespace stripped; empty label -> no slot */
+	CHECK(&recs[5], 5, recs[5].nslot == 1 && strcmp(recs[5].slot, "HOST-ROOT") == 0,
+	      "03.0 label stripped");
+	CHECK(&recs[2], 2, recs[2].nslot == 1 && strcmp(recs[2].slot, "SLOT1") == 0,
+	      "01.0 SLOT1");
+	CHECK(&recs[7], 7, recs[7].nslot == 0, "40:00.0 empty label");
+
+	/* second domain: global parent indices across the whole table */
+	CHECK(&recs[7], 7, recs[7].type == 0x02 && recs[7].domain == 0x0001 &&
+	      recs[7].bus == 0x40 && recs[7].parent == 1 && recs[7].lspeed == 5 &&
+	      recs[7].lwidth == 8, "40:00.0 bridge");
+	CHECK(&recs[8], 8, recs[8].bus == 0x41 && recs[8].parent == 7, "41:00.0 global parent");
+
+	printf("selftest: collect records OK (kind map, link/label degradation, "
+	       "dual-domain ordering)\n");
+	return 0;
+}
+
+/*
+ * Chunking for the IPMI send path. The 161B fixture output must come out as
+ * a single 200B-capped chunk; synthetic buffers exercise multi-chunk slicing
+ * and the wire header [total_len u16 LE][offset u16 LE][len u8][payload].
+ * These run purely on ipmi_next_chunk(); no /dev/ipmi0 I/O happens here.
+ */
+static int test_ipmi_chunking(void)
+{
+	uint8_t buf[3830];
+	struct ipmi_chunk_req ch;
+	size_t offset;
+	int ret, chunks;
+
+	/* small case: exact wire bytes for a 3-byte payload */
+	buf[0] = 0xDE; buf[1] = 0xAD; buf[2] = 0xBE;
+	ret = ipmi_next_chunk(buf, 3, 0, &ch);
+	if (ret != 1 || ch.total_len != 3 || ch.offset != 0 || ch.len != 3 ||
+	    ch.data_len != 5 + 3)
+		return 1;
+	if (ch.data[0] != 0x03 || ch.data[1] != 0x00 || /* total_len 3 LE */
+	    ch.data[2] != 0x00 || ch.data[3] != 0x00 || /* offset 0 LE */
+	    ch.data[4] != 0x03 ||                       /* slice len */
+	    ch.data[5] != 0xDE || ch.data[6] != 0xAD || ch.data[7] != 0xBE)
+		return 1;
+
+	/* fixture-sized output (161B): one chunk, same wire header LE */
+	{
+		struct topo_rec recs[16];
+		uint8_t out[512];
+		size_t len = 0;
+		int n = 0;
+
+		ret = collect("tests/fixture", recs, 16, &n);
+		if (ret != 0 || n != 9)
+			return 1;
+		ret = serialize(recs, n, out, sizeof(out), &len);
+		if (ret != 0 || len != 161)
+			return 1;
+		ret = ipmi_next_chunk(out, len, 0, &ch);
+		if (ret != 1 || ch.total_len != 161 || ch.offset != 0 ||
+		    ch.len != 161 || ch.data_len != 5 + 161)
+			return 1;
+		if (ch.data[0] != 0xA1 || ch.data[1] != 0x00 || /* 161 LE */
+		    ch.data[2] != 0x00 || ch.data[3] != 0x00 ||
+		    ch.data[4] != 161 ||
+		    ch.data[5] != out[0] || ch.data[165] != out[160])
+			return 1;
+		if (ipmi_next_chunk(out, len, 161, &ch) != 0)
+			return 1;
+	}
+
+	/* 450B synthetic: chunks 200/200/50 at offsets 0/200/400, total 450 */
+	for (ret = 0; ret < 450; ret++)
+		buf[ret] = (uint8_t)(ret & 0xFF);
+	offset = 0;
+	chunks = 0;
+	while ((ret = ipmi_next_chunk(buf, 450, offset, &ch)) == 1) {
+		size_t want = (chunks < 2) ? 200 : 50;
+		size_t want_off = (size_t)chunks * 200;
+		size_t i;
+
+		if (chunks > 2 || ch.total_len != 450 ||
+		    ch.offset != want_off || ch.len != want ||
+		    ch.data_len != 5 + want ||
+		    ch.data[0] != 0xC2 || ch.data[1] != 0x01 || /* 450 LE */
+		    ch.data[2] != (uint8_t)want_off ||
+		    ch.data[3] != (uint8_t)(want_off >> 8) ||
+		    ch.data[4] != want)
+			return 1;
+		for (i = 0; i < want; i++) {
+			if (ch.data[5 + i] != buf[want_off + i])
+				return 1;
+		}
+		offset = ch.offset + ch.len;
+		chunks++;
+	}
+	if (ret != 0 || chunks != 3)
+		return 1;
+
+	/* design-doc sizing: 3830B -> 20 chunks, last one 30B at offset 3800 */
+	offset = 0;
+	chunks = 0;
+	while ((ret = ipmi_next_chunk(buf, 3830, offset, &ch)) == 1) {
+		if (chunks == 19 && (ch.offset != 3800 || ch.len != 30))
+			return 1;
+		if (chunks > 19)
+			return 1;
+		offset = ch.offset + ch.len;
+		chunks++;
+	}
+	if (ret != 0 || chunks != 20)
+		return 1;
+
+	/* degenerate cases: empty buffer sends nothing, 1B sends one 1B chunk */
+	if (ipmi_next_chunk(buf, 0, 0, &ch) != 0)
+		return 1;
+	ret = ipmi_next_chunk(buf, 1, 0, &ch);
+	if (ret != 1 || ch.len != 1 || ch.total_len != 1)
+		return 1;
+	/* total_len is a u16 header field; oversized input must be refused */
+	if (ipmi_next_chunk(buf, 0x10000, 0, &ch) != -EINVAL)
+		return 1;
+	if (ipmi_next_chunk(NULL, 1, 0, &ch) != -EINVAL)
+		return 1;
+
+	printf("selftest: ipmi chunking OK (3B wire bytes, 161B=1 chunk, "
+	       "450B=200/200/50, 3830B=20 chunks)\n");
+	return 0;
+}
+
+/*
+ * Daemon success-round logging throttle. Under journald an unconditional
+ * "N records" line every 5s floods the journal; only the first success of a
+ * streak (failure->success transition, streak==1) and streak==N*720 (~1h)
+ * are worth a line. Pure predicate so it is testable without sleeping.
+ */
+static int test_log_throttle(void)
+{
+	struct { unsigned streak; int want; } cases[] = {
+		{ 0, 0 },    /* failure round: never logged here */
+		{ 1, 1 },    /* first success after failure: state change */
+		{ 2, 0 },    /* quiet in a long success streak */
+		{ 719, 0 },
+		{ 720, 1 },  /* one hour of success: heartbeat */
+		{ 721, 0 },
+		{ 1440, 1 },
+	};
+	size_t i;
+
+	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		if (log_success_round(cases[i].streak) != cases[i].want) {
+			fprintf(stderr, "selftest: log_success_round(%u) = %d, want %d\n",
+				cases[i].streak, log_success_round(cases[i].streak),
+				cases[i].want);
+			return 1;
+		}
+	}
+	printf("selftest: log throttle OK (streak 1/720/1440 log, others quiet)\n");
+	return 0;
+}
+
+#endif /* TESTS_H */

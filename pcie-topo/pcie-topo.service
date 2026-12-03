@@ -1,0 +1,12 @@
+[Unit]
+Description=PCIe topology reporter
+After=systemd-modules-load.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/pcie-topo
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
